@@ -1,5 +1,6 @@
 import ast
 import json
+from unittest.mock import patch
 
 from kagllm import notebook
 
@@ -23,6 +24,41 @@ def test_every_hf_call_in_the_notebook_exists_in_the_huggingface_hub_it_installs
 def test_every_cell_is_valid_python():
     for cell in build()["cells"]:
         ast.parse("".join(cell["source"]))
+
+
+def test_vision_notebook_downloads_and_loads_projector():
+    result = json.loads(notebook.build(
+        "unsloth/Qwen3.8-27B-GGUF", "model.gguf", "vision", 8192, 1.0,
+        mmproj="mmproj-F16.gguf",
+    ))
+    cells = ["".join(cell["source"]) for cell in result["cells"]]
+    for cell in cells:
+        ast.parse(cell)
+    assert 'PROJECTOR_FILE = \'mmproj-F16.gguf\'' in cells[0]
+    assert 'HF_HUB_DISABLE_XET' in cells[0]
+    assert 'filename=PROJECTOR_FILE' in ''.join(cells)
+    assert '"--mmproj", str(PROJECTOR_PATH)' in ''.join(cells)
+
+
+def test_up_passes_projector_and_reduced_context_to_deploy():
+    from kagllm import cli
+    from typer.testing import CliRunner
+
+    with (
+        patch.object(cli, "_profile") as profile,
+        patch.object(cli, "_connect"),
+        patch.object(cli.HfApi, "file_exists", return_value=True),
+        patch.object(cli.kaggle_ops, "status", return_value="NONE"),
+        patch.object(cli, "_deploy") as deploy,
+    ):
+        profile.return_value.kaggle_user = "example"
+        result = CliRunner().invoke(cli.app, [
+            "up", "--repo", "unsloth/Qwen3.8-27B-GGUF", "--file", "model.gguf",
+            "--mmproj", "mmproj-F16.gguf", "--detach",
+        ])
+        assert result.exit_code == 0, result.output
+        assert deploy.call_args.args[5] == 8192
+        assert deploy.call_args.kwargs["mmproj"] == "mmproj-F16.gguf"
 
 
 def test_settings_cell_holds_the_model_choice():

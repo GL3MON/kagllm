@@ -1,11 +1,15 @@
 """kagllm: run any GGUF model on Kaggle's free T4 GPUs and get an OpenAI-compatible URL."""
+import os
+import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Annotated
 
 import questionary
 import requests
 import typer
+from huggingface_hub import HfApi
 from huggingface_hub.errors import HfHubHTTPError
 from rich.live import Live
 from rich.text import Text
@@ -24,6 +28,7 @@ app.add_typer(account_app, name="account")
 
 DEFAULT_MODEL = {"repo": "unsloth/Qwen3.8-27B-GGUF", "file": "Qwen3.8-27B-UD-Q4_K_XL.gguf"}
 AUTO_CONTEXT = 0  # llama.cpp picks the largest context that fits the model and the GPUs
+VISION_CONTEXT = 8192
 FRIENDLY_ERRORS = (ValueError, RuntimeError, TimeoutError, KeyError, requests.RequestException, HfHubHTTPError)
 
 
@@ -284,7 +289,7 @@ def _tokens_uploaded(api, profile: config.Profile) -> bool:
 
 def _deploy(
     api, profile: config.Profile, repo: str, file: str, name: str, ctx: int, hours: float, llama_from: str,
-    engine: str = strata.LLAMA, requeue_after: float = 5,
+    engine: str = strata.LLAMA, requeue_after: float = 5, *, mmproj: str | None = None,
 ) -> None:
     steps = ui.Checklist()
     if engine == strata.STRATA:
@@ -316,7 +321,10 @@ def _deploy(
                 entry = strata.find_repo(repo)
                 nb = notebook.build_strata(entry.family, entry.model, name, entry.context, entry.retry_context, deployed_at, entry.raw)
             else:
-                nb = notebook.build(repo, file, name, ctx, deployed_at, profile.use_public_cache, llama_from, hf_ops.PUBLIC_CACHE_REPO)
+                nb = notebook.build(
+                    repo, file, name, ctx, deployed_at, profile.use_public_cache, llama_from,
+                    hf_ops.PUBLIC_CACHE_REPO, mmproj=mmproj,
+                )
             version = kaggle_ops.start_run(api, profile.kaggle_user, nb, profile.dataset_ref, hours)
             # Record the run now, so the dashboard knows it even if this screen is closed before the URL appears.
             run = {"url": None, "model": name, "ctx": ctx, "version": version, "started": deployed_at, "hours": hours, "engine": engine}
@@ -416,6 +424,7 @@ def _show_connection(profile: config.Profile, url: str, model: str, ctx: int, ho
 def up(
     repo: Annotated[str | None, typer.Option(help="Hugging Face repo with GGUF files.")] = None,
     file: Annotated[str | None, typer.Option(help="GGUF file in that repo (asked if missing).")] = None,
+    mmproj: Annotated[str | None, typer.Option(help="Vision projector GGUF in the same repo, for image and video input.")] = None,
     name: Annotated[str | None, typer.Option(help="Model name for clients (default: from the file name).")] = None,
     ctx: Annotated[int, typer.Option(help="Context size in tokens. 0 = auto: the largest that fits the model and the GPUs.")] = AUTO_CONTEXT,
     hours: Annotated[float, typer.Option(help="Stop the run automatically after this many hours (Kaggle max 12).")] = 8.0,
@@ -426,7 +435,16 @@ def up(
     """Deploy a model, get its URL, then watch it on the live dashboard."""
     if llama_from not in notebook.LLAMA_SOURCES:
         raise ValueError(f"--llama-from must be one of: {', '.join(notebook.LLAMA_SOURCES)}")
+    if mmproj and (not repo or not file):
+        raise typer.BadParameter("--mmproj requires --repo and --file")
+    if mmproj and _engine(repo) != strata.LLAMA:
+        raise typer.BadParameter("--mmproj requires a llama.cpp GGUF repository")
     profile = _profile()
+    if mmproj:
+        if not HfApi(token=profile.hf_token).file_exists(repo_id=repo, filename=mmproj):
+            raise typer.BadParameter(f"Projector {mmproj!r} was not found in {repo}")
+        if ctx == AUTO_CONTEXT:
+            ctx = VISION_CONTEXT
     api = _connect(profile)
 
     if kaggle_ops.status(api, profile.kernel_ref) in kaggle_ops.ACTIVE:
@@ -457,7 +475,10 @@ def up(
 
     try:
         default_name = strata.name_for(strata.find_repo(repo)) if engine == strata.STRATA else model_name_for(file)
-        _deploy(api, profile, repo, file, name or default_name, ctx, min(hours, 12), llama_from, engine, requeue_after)
+        _deploy(
+            api, profile, repo, file, name or default_name, ctx, min(hours, 12), llama_from,
+            engine, requeue_after, mmproj=mmproj,
+        )
     except KeyboardInterrupt:
         ui.warn(STOPPED_WATCHING)
         raise typer.Exit(130)
@@ -466,6 +487,20 @@ def up(
 
 
 STOPPED_WATCHING = "Stopped watching. The run keeps going on Kaggle: [bold]kagllm reconnect[/] to follow it again, or [bold]kagllm down[/]."
+
+
+@app.command(
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    add_help_option=False,
+)
+def reranker(ctx: typer.Context):
+    """Deploy or inspect the VideoStir reranker using this KLLM profile."""
+    root = Path(os.environ.get("VIDEOSTIR_ROOT", Path.cwd()))
+    script = root / "scripts/deploy_kagllm_reranker.py"
+    if not script.is_file():
+        raise typer.BadParameter("Run from the VideoStir repo or set VIDEOSTIR_ROOT.")
+    result = subprocess.run([sys.executable, str(script), *ctx.args], check=False)
+    raise typer.Exit(result.returncode)
 
 
 @app.command()

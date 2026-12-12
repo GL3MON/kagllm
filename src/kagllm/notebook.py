@@ -133,7 +133,11 @@ LLAMA_CELL = _LLAMA_CELL.replace("__CMAKE_FLAGS__", json.dumps(CMAKE_FLAGS))
 
 MODEL_CELL = """print(f"[kagllm] stage download {MODEL_FILE}", flush=True)
 MODEL_PATH = hf_hub_download(repo_id=MODEL_REPO, filename=MODEL_FILE, local_dir=str(ROOT / "models"))
-print("Model downloaded:", MODEL_PATH)"""
+print("Model downloaded:", MODEL_PATH)
+PROJECTOR_PATH = None
+if PROJECTOR_FILE:
+    print(f"[kagllm] stage download {PROJECTOR_FILE}", flush=True)
+    PROJECTOR_PATH = hf_hub_download(repo_id=MODEL_REPO, filename=PROJECTOR_FILE, local_dir=str(ROOT / "models"))"""
 
 # Lines of llama-server's own log worth relaying to the run log (shown by `kagllm logs` as "[llama] ...").
 SERVER_LOG_PATTERN = r"error|warn|fail|exceed|truncat|out of memory|llama_params_fit|n_ctx_slot|context size"
@@ -159,6 +163,7 @@ env["LLAMA_API_KEY"] = API_KEY
 cmd = [
     str(SERVER),
     "--model", str(MODEL_PATH),
+    *(["--mmproj", str(PROJECTOR_PATH)] if PROJECTOR_PATH else []),
     "--alias", MODEL_NAME,
     "--host", "127.0.0.1",
     "--port", str(PORT),
@@ -506,9 +511,15 @@ def build(
     use_public_cache: bool = True,
     llama_from: str = "auto",
     public_repo: str = "abdullah0x0/kllm-llama-server",
+    *,
+    mmproj: str | None = None,
 ) -> str:
     """The notebook JSON for one deploy."""
     settings = settings_cell(repo, file, name, ctx, deployed_at, use_public_cache, llama_from, public_repo)
+    if mmproj:
+        # The large GGUF download crashed with Xet in the Kaggle notebook.
+        settings = 'import os\nos.environ["HF_HUB_DISABLE_XET"] = "1"\n' + settings
+    settings += f"\nPROJECTOR_FILE = {mmproj!r}\n"
     return _to_notebook([
         settings, SETUP_CELL, SECRETS_CELL, STOP_WATCHER_CELL, LLAMA_CELL, MODEL_CELL, SERVER_CELL, TUNNEL_CELL, KEEP_ALIVE_CELL
     ])
